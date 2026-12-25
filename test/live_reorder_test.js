@@ -31,7 +31,7 @@ const SB = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sv-reorder-'))
 app.setPath('userData', path.join(SB, 'userData'));
 fs.mkdirSync(path.join(SB, 'userData'), { recursive: true });
 fs.writeFileSync(path.join(SB, 'userData', 'prefs.json'), JSON.stringify({ autoUpdateCheck: false }));
-const OUT = path.join(SB, 'Out'); fs.mkdirSync(OUT);
+let OUT = path.join(SB, 'Out'); fs.mkdirSync(OUT);
 const DIRS = ['CardA', 'CardB', 'CardC'].map((n) => { const d = path.join(SB, n); fs.mkdirSync(d); fs.writeFileSync(path.join(d, `${n}.mov`), 'x'); return d; });
 
 /* spawn spy — installed before main.js (→ pipeline.js) is required. */
@@ -130,6 +130,8 @@ app.whenReady().then(async () => {
   for (let k = 0; k < 100 && (await js('runActive')); k++) await wait(50);
   await js(`queue.length = 0; renderQueue(); true`);
   encodes.length = 0;
+  // Same clips within the same minute: another Output, or they are Duplicates (3.3.2).
+  OUT = path.join(SB, 'Out2'); fs.mkdirSync(OUT);
   const ids2 = await stageAll();
   await drag(ids2[2], ids2[1]);
   await wait(100);

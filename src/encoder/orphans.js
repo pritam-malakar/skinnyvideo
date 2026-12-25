@@ -46,6 +46,17 @@ async function isDeletablePartial(p, recorded, roots) {
   return isUnderRoots(p, roots);
 }
 
+/* True while p's external drive or network share is not mounted: "/Volumes/X"
+   itself is absent. Such a partial can't be checked, so it must stay recorded
+   and be offered once the drive is back. */
+function isOnUnmountedVolume(p, volumesDir = '/Volumes') {
+  if (typeof p !== 'string' || !p.startsWith(volumesDir + path.sep)) return false;
+  const name = p.slice(volumesDir.length + 1).split(path.sep)[0];
+  return !!name && !fs.existsSync(path.join(volumesDir, name));
+}
+/* Does a recorded partial still need tracking? */
+const stillTracked = (p, volumesDir) => fs.existsSync(p) || isOnUnmountedVolume(p, volumesDir);
+
 /* recorded: paths the pipeline recorded. roots: known output roots.
    Returns [{ path, size }] for those still on disk that pass the contract. */
 async function findOrphanPartials(recorded, roots) {
@@ -152,4 +163,4 @@ async function recoverPartials(paths, { recorded = [], roots = [], info = {}, du
   return recovered;
 }
 
-module.exports = { isUnderRoots, isDeletablePartial, findOrphanPartials, deletePartials, classifyPartials, recoverPartials };
+module.exports = { isUnderRoots, isOnUnmountedVolume, stillTracked, isDeletablePartial, findOrphanPartials, deletePartials, classifyPartials, recoverPartials };
