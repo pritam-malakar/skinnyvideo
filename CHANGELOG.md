@@ -1,5 +1,34 @@
 # Changelog
 
+## 3.3.2 — unreleased
+
+- **Large files no longer fail at the very end on slow drives.** The last step
+  of an encode rewrites the whole file in place so it opens quickly. The file
+  doesn't grow while that happens, so on a hard drive or network share
+  SkinnyVideo took the encoder for stuck after about two minutes, ended it, and
+  marked a good encode failed. It now sees that the file is still being written.
+- **"Stop and quit" quits.** From the window's close button it only closed the
+  window, and from then on closing or quitting during an encode gave no warning.
+- **Dry run no longer says every file failed.** Rows read Previewed, and the
+  run summary keeps the estimated savings on screen.
+- **A batch added after reopening the window always runs.** If you had removed
+  a queued batch before closing the window, the next batch could sit at Queued
+  forever.
+- **A file that can't be given its final name fails alone.** It used to end the
+  whole batch and blame a lost drive. The finished encode is kept, and the next
+  launch offers to keep it.
+- Dropping a `_FAILED` folder to retry it puts the results at the top of the
+  run folder, not inside its `_FAILED/`.
+- The "Duplicate" check works: running the same file with the same settings
+  into the same Output folder within the same minute keeps the finished copy.
+  It never triggered before, and a second copy was made.
+- Dropping a folder together with a file from inside it lists that file once.
+  The second row used to end as Failed.
+- Unfinished files on an external drive or network share are still offered for
+  cleanup if SkinnyVideo was opened once while the drive was disconnected.
+- The progress bar and counts cover the current run only, not batches finished
+  in an earlier one.
+
 ## 3.3.1 — 2026-10-21
 
 Fixes for six findings from an external audit of 3.3.0.

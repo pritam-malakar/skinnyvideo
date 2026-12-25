@@ -804,6 +804,7 @@ body.pro-mode .safety-bar { display: flex; }
 .qrow .status.paused .pill                                     { background: var(--lemon); color: var(--ink); }
 .qrow .status.existed .pill                                    { background: var(--card-2); color: var(--fg-2); }
 .qrow .status.skipped .pill                                    { background: var(--card-2); color: var(--fg-2); }
+.qrow .status.previewed .pill                                  { background: var(--card-2); color: var(--fg-2); }
 
 /* batch progress bar — mint on track */
 .qbatch-status .progressbar {

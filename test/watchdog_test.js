@@ -17,6 +17,11 @@
                  preserved), stallReason 'no-growth'.
      nofile    — burst, never creates the output → killed at ~window,
                  stallReason 'no-output-file'.
+     rewrite   — v3.3.2, the +faststart pass: silent, size CONSTANT, bytes
+                 rewritten in place → survives (mtime moves), code 0.
+     latemtime — same, but the share never shows a new size or mtime (probe
+                 seam): at ~100% progress it survives past the window and is
+                 still killed at the ceiling; mid-encode it dies at the window.
      ceiling   — silent child + probes that return UNKNOWN every time (the
                  one condition a healthy filesystem cannot fabricate — a
                  genuinely hung SMB stat; injected via the probeOutSize seam,
@@ -108,6 +113,35 @@ async function caseNofile() {
   check(wall < 12, `killed at about one window (${wall.toFixed(1)}s)`);
 }
 
+async function caseRewrite() {
+  const out = path.join(TMP, 'rewrite.out');
+  const [cmd, args] = sh(`
+    dd if=/dev/zero of="${out}" bs=1024 count=64 2>/dev/null
+    echo "frame= 1 starting" 1>&2
+    i=0; while [ $i -lt 12 ]; do sleep 1; dd if=/dev/zero of="${out}" bs=1024 count=1 seek=$i conv=notrunc 2>/dev/null; i=$((i+1)); done
+    echo "frame= 999 done" 1>&2
+    exit 0
+  `);
+  const r = await runCmd(cmd, args, { stallTimeoutMs: 3000, outPath: out });
+  console.log(`  rewrite: code=${r.code} stalled=${!!r.stalled} reason=${r.stallReason} outBytes=${fs.statSync(out).size}`);
+  check(fs.statSync(out).size === 65536 && !r.stalled && r.code === 0,
+    'silent in-place rewrite of a constant-size output SURVIVES (faststart on a slow drive)');
+}
+
+async function caseLatemtime() {
+  const go = async (progress) => {
+    const [cmd, args] = sh('echo "frame= 1" 1>&2; sleep 60');
+    const t0 = Date.now();
+    const r = await runCmd(cmd, args, { stallTimeoutMs: 1000, stallCeilingMs: 6000, outPath: '/x',
+      probeOutSize: async () => ({ size: 1000, mtimeMs: 5 }), getProgress: () => progress });
+    return { r, s: (Date.now() - t0) / 1000 };
+  };
+  const [end, mid] = await Promise.all([go(1), go(0.5)]);
+  console.log(`  latemtime: at 100% killed after ${end.s.toFixed(1)}s, at 50% after ${mid.s.toFixed(1)}s`);
+  check(end.r.stallReason === 'no-growth' && end.s >= 6 && end.s < 12, 'at ~100% a silent output gets until the ceiling, and no longer');
+  check(mid.r.stallReason === 'no-growth' && mid.s < 4, 'mid-encode it is still killed at the window');
+}
+
 async function caseCeiling() {
   const out = path.join(TMP, 'ceiling.out');
   const [cmd, args] = sh(`
@@ -156,7 +190,7 @@ async function casePauseCeiling() {
 }
 
 (async () => {
-  const cases = { growing: caseGrowing, fullscale: caseFullscale, dead: caseDead, nofile: caseNofile, ceiling: caseCeiling, pauseceiling: casePauseCeiling };
+  const cases = { growing: caseGrowing, fullscale: caseFullscale, dead: caseDead, nofile: caseNofile, rewrite: caseRewrite, latemtime: caseLatemtime, ceiling: caseCeiling, pauseceiling: casePauseCeiling };
   const torun = MODE === 'all' ? Object.keys(cases) : [MODE];
   for (const k of torun) {
     console.log(`\n— ${k} —`);

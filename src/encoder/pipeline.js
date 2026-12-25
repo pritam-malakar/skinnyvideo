@@ -2,7 +2,7 @@ const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
 const { spawn } = require('child_process');
-const { assignStems, reserveTempStem, isRunFolderName } = require('./naming');
+const { assignStems, reserveTempStem, isRunFolderName, safeFolderName } = require('./naming');
 let _electronApp = null;
 try { _electronApp = require('electron').app; } catch {}
 
@@ -115,6 +115,8 @@ async function ffmpegVersionLine(ffmpegPath) {
    can't hang that check either. */
 const STALL_TIMEOUT_MS = 60000;
 const REACH_TIMEOUT_MS = 3000;
+/* Slowest disk the faststart rewrite is given time for (see armStall). */
+const FINALIZE_MIN_BYTES_PER_MS = 2000;   // 2 MB/s
 
 /* ─── Finalization detector (v2.2.8) ─────────────────────────────────────────
    Separate from the stall watchdog. Finalization is NOT silence — it's "encode
@@ -229,7 +231,13 @@ function runCmd(cmd, args, { onStderr, onStdout, signal, onSpawn, stallTimeoutMs
                                    exactly the false positive this fixes.
                                    Cancel/Stop remain available to the
                                    operator.
-         · same size (definite)  → genuine stall; kill now (same promptness
+         · same size, newer mtime → alive: the +faststart pass rewrites the
+                                   whole file in place, silent and without
+                                   growing it, for minutes on a slow disk.
+         · same size, same mtime, encode at ~100% → probably that same pass on
+                                   a share that reports mtime late. Kill only
+                                   after max(ceiling, size at 2 MB/s).
+         · same size otherwise   → genuine stall; kill now (same promptness
                                    as the old watchdog).
          · ENOENT (never made)   → dead before first write; kill now.
          · probe timed out       → UNKNOWN (a stat() on a flushing SMB mount
@@ -241,12 +249,13 @@ function runCmd(cmd, args, { onStderr, onStdout, signal, onSpawn, stallTimeoutMs
        Callers without outPath (ffprobe, -version) keep pure-silence kills. */
     const ceilingMs = stallCeilingMs || (stallTimeoutMs ? stallTimeoutMs * 5 : 0);
     const probe = probeOutSize || ((p) => withTimeout(
-      fsp.stat(p).then((s) => s.size, (e) => (e && e.code === 'ENOENT' ? -2 : null)),
+      fsp.stat(p).then((s) => ({ size: s.size, mtimeMs: s.mtimeMs }), (e) => (e && e.code === 'ENOENT' ? -2 : null)),
       REACH_TIMEOUT_MS,
       null
     ));
     let lastSize = -1;            // largest size confirmed so far (-1 = none)
-    let lastAliveAt = Date.now(); // last data OR confirmed growth
+    let lastMtime = 0;            // newest output mtime seen so far
+    let lastAliveAt = Date.now(); // last data OR confirmed growth/rewrite
     const killStalled = (reason, windowS) => {
       try { child.kill('SIGTERM'); } catch {}
       setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 1500);
@@ -262,17 +271,30 @@ function runCmd(cmd, args, { onStderr, onStdout, signal, onSpawn, stallTimeoutMs
         // refresh lastAliveAt so the probe-blind ceiling restarts at resume.
         if (isPaused && isPaused()) { lastAliveAt = Date.now(); armStall(); return; }
         if (!outPath) { killStalled('silent', Math.round(stallTimeoutMs / 1000)); return; }
-        let size = null;
-        try { size = await probe(outPath); } catch { size = null; }
+        let seen = null;
+        try { seen = await probe(outPath); } catch { seen = null; }
         if (settled) return;                     // closed/cancelled while probing
-        if (typeof size === 'number' && size > lastSize && size !== -2) {
-          lastSize = size;
-          lastAliveAt = Date.now();              // confirmed growth resets the ceiling
+        // The default probe gives { size, mtimeMs }; -2 / null / a bare size also work.
+        const size = seen && typeof seen === 'object' ? seen.size : seen;
+        const mtime = (seen && typeof seen === 'object' && seen.mtimeMs) || 0;
+        if (typeof size === 'number' && size !== -2 && (size > lastSize || mtime > lastMtime)) {
+          lastSize = Math.max(lastSize, size);
+          lastMtime = Math.max(lastMtime, mtime);
+          lastAliveAt = Date.now();              // confirmed writing resets the ceiling
           armStall();
           return;
         }
         if (size === -2) { killStalled('no-output-file', Math.round(stallTimeoutMs / 1000)); return; }
-        if (typeof size === 'number') { killStalled('no-growth', Math.round(stallTimeoutMs / 1000)); return; }
+        if (typeof size === 'number') {
+          let p = null;
+          try { p = getProgress ? getProgress() : null; } catch { p = null; }
+          const allowMs = (typeof p === 'number' && p >= FINALIZE_NEAR)
+            ? Math.max(ceilingMs, size / FINALIZE_MIN_BYTES_PER_MS) : 0;
+          const silentMs = Date.now() - lastAliveAt;
+          if (silentMs < allowMs) { armStall(); return; }
+          killStalled('no-growth', Math.round((allowMs ? silentMs : stallTimeoutMs) / 1000));
+          return;
+        }
         // UNKNOWN — probe-blind. Extend, unless the hard ceiling has passed.
         if (ceilingMs && Date.now() - lastAliveAt >= ceilingMs) {
           killStalled('probe-blind', Math.round(ceilingMs / 1000));
@@ -567,7 +589,11 @@ function relativeFromRoot(rootKind, root, file) {
 /* `stem` comes from ./naming, so two sources never share an output path. */
 function destForInput(runDir, rootKind, root, inputFile, stem, tmpStem) {
   const rel = relativeFromRoot(rootKind, root, inputFile);
-  const dir = path.join(runDir, path.dirname(rel));
+  /* A source folder that is itself named "_FAILED" (retrying an earlier run's
+     failures) must not mirror into the run's own _FAILED/, which flatten leaves
+     alone — its good outputs would sit among the failed originals. */
+  const [top, ...rest] = path.dirname(rel).split(path.sep);
+  const dir = path.join(runDir, top.toLowerCase() === '_failed' ? safeFolderName(top) : top, ...rest);
   return {
     finalPath: path.join(dir, stem + '.mp4'),
     tmpPath: path.join(dir, tmpStem + '.mp4'),
@@ -575,12 +601,28 @@ function destForInput(runDir, rootKind, root, inputFile, stem, tmpStem) {
   };
 }
 
-/* finalPath → the source that produced it. "Already done" fires only when
-   the existing output is THIS source's.
+/* finalPath → what produced it: the ORIGINAL source (never a staged link), its
+   size and mtime, and the encode settings. "Already done" fires only when an
+   output of this same run folder matches on all of them, so the same clip in
+   the other tier is still encoded. flatten moves outputs after each batch;
+   noteMoved keeps the paths current.
    ponytail: in-process only — after an app restart a same-minute rerun
    re-encodes under a new name instead of skipping (the safe direction).
    Persist it in the run folder if resume across restarts ever matters. */
 const madeFrom = new Map();
+const madeKey = (source, v, settings) =>
+  JSON.stringify([source, v.size, v.mtimeMs, Object.entries(settings).sort(([a], [b]) => (a < b ? -1 : 1))]);
+function existingOutput(runDir, key) {
+  for (const [p, k] of madeFrom) {
+    if (k === key && p.startsWith(runDir + path.sep) && fs.existsSync(p)) return p;
+  }
+  return null;
+}
+function noteMoved(from, to) {
+  if (!madeFrom.has(from)) return;
+  madeFrom.set(to, madeFrom.get(from));
+  madeFrom.delete(from);
+}
 
 function humanBytes(n) {
   if (!Number.isFinite(n)) return '0 B';
@@ -932,6 +974,7 @@ async function runBatch(batch, controlOrFn, onProgress) {
   const partials = [];
   const isPaused    = ctl.isPaused    || (() => false);
   const isSkipped   = ctl.isSkipped   || (() => false);
+  const originalOf  = ctl.originalOf  || ((f) => f);   // staged link → the operator's own path
   const waitWhilePaused = ctl.waitWhilePaused || (() => Promise.resolve());
   /* 3.3.1: EVERY encode attempt (primary, colour-tag-free retry, libx265
      fallback) passes this right before it spawns — a pause between two
@@ -1037,6 +1080,9 @@ async function runBatch(batch, controlOrFn, onProgress) {
   let failedNoCopy = 0;     // failed AND original unreadable/missing — no copy made
   let failedDestLost = 0;   // failed because the destination drive went away
   let failedChanging = 0;   // failed because the source was still being written
+  let failedUnsaved = 0;    // encoded, but could not be given its final name
+  let saveError = null;     // the first such error, for the batch result
+  const unsaved = [];       // their temp files: whole encodes, kept for the next launch's Keep prompt
   let destLost = false;     // sticky once the destination is confirmed gone
   let stopped = false;      // left files unstarted on "Stop after current file"
   let alreadyDone = 0;
@@ -1075,6 +1121,23 @@ async function runBatch(batch, controlOrFn, onProgress) {
       reclaimed, processed, failed, alreadyDone,
       elapsedMs: Date.now() - startTs, outcome: 'fail',
       failKind: copied ? 'copied' : 'nocopy', reason
+    });
+  }
+
+  /* The encode finished but its final rename failed. The temp file is whole, so
+     it is left in place (and recorded) for the next launch to offer Keep, and
+     only THIS file fails — the batch goes on. */
+  function recordUnsaved(v, i, tmpPath, e) {
+    failed++; failedUnsaved++; done++;
+    if (!saveError) saveError = e.message;
+    unsaved.push(tmpPath);
+    log(`SAVE-FAIL ${v.file} :: ${e.message} (finished encode left at ${tmpPath})`);
+    onProgress && onProgress({
+      type: 'file-done', index: i + 1, total: totalFiles,
+      file: v.file, basename: path.basename(v.file),
+      reclaimed, processed, failed, alreadyDone,
+      elapsedMs: Date.now() - startTs, outcome: 'fail',
+      failKind: 'unsaved', reason: 'finished, but could not be given its final name'
     });
   }
 
@@ -1154,7 +1217,12 @@ async function runBatch(batch, controlOrFn, onProgress) {
        file fast and stop the batch — every remaining file would fail the same
        way, and we must not block on a dead path. */
     if (!(await isDestWritable(runDir))) { recordDestLost(v, i); break; }
-    await ensureDir(dir);
+    try { await ensureDir(dir); } catch (e) {
+      log(`MKDIR-FAIL ${dir} :: ${e.message}`);
+      if (!(await isDestWritable(runDir))) { recordDestLost(v, i); break; }
+      await recordPlainFailure(v, i, 'could not create the output folder');
+      continue;
+    }
 
     onProgress && onProgress({
       type: 'file-start',
@@ -1164,11 +1232,12 @@ async function runBatch(batch, controlOrFn, onProgress) {
       basename: path.basename(v.file)
     });
 
-    if (fs.existsSync(finalPath) && madeFrom.get(finalPath) === v.file) {
+    const existing = existingOutput(runDir, madeKey(originalOf(v.file), v, settings));
+    if (existing) {
       alreadyDone++;
       done++;
       let existedSize = 0;
-      try { existedSize = (await fsp.stat(finalPath)).size; } catch {}
+      try { existedSize = (await fsp.stat(existing)).size; } catch {}
       log(`SKIP-EXISTS  ${v.file} (Duplicate: already in a batch going to this same run folder; already present in destination)`);
       onProgress && onProgress({
         type: 'file-done',
@@ -1220,6 +1289,7 @@ async function runBatch(batch, controlOrFn, onProgress) {
       const later = await statOrNull(v.file);
       if (later && (later.size !== now.size || later.mtimeMs !== now.mtimeMs)) { recordSourceChanging(v, i); continue; }
       v.size = (later || now).size;   // settled: account against the real final size
+      v.mtimeMs = (later || now).mtimeMs;
     }
 
     /* Something already sits at the reserved temp path (e.g. an earlier run's
@@ -1501,6 +1571,18 @@ async function runBatch(batch, controlOrFn, onProgress) {
         const outTc = (ovs && ovs.tags && ovs.tags.timecode) || (outProbe && outProbe.format && outProbe.format.tags && outProbe.format.tags.timecode);
         if (outTc === timecode) log(`TIMECODE ${v.file} ${timecode}`);
       }
+      /* Name it before anything is counted, so a failure here is one failed file. */
+      let outStat;
+      try {
+        outStat = await fsp.stat(tmpPath);
+        await fsp.rename(tmpPath, finalPath);
+      } catch (e) {
+        if (!(await isDestWritable(runDir))) { recordDestLost(v, i); break; }
+        recordUnsaved(v, i, tmpPath, e);
+        continue;
+      }
+      madeFrom.set(finalPath, madeKey(originalOf(v.file), v, settings));
+      await setMtimeFromSource(v.file, finalPath);
       /* Dolby Vision loss depends on the encoder that actually ran (the
          fallback is always x265). */
       const hdrMeta = detectDroppedHdrMeta(probe?.streams, frameColor, usedFallback ? 'libx265' : settings.vcodec);
@@ -1508,10 +1590,6 @@ async function runBatch(batch, controlOrFn, onProgress) {
         hdrMetaDropped++;
         log(`HDR-METADATA ${v.file} :: dropped: ${hdrMeta.join(', ')} (HDR color tags and HDR10 mastering display / content light are kept)`);
       }
-      await fsp.rename(tmpPath, finalPath);
-      madeFrom.set(finalPath, v.file);
-      await setMtimeFromSource(v.file, finalPath);
-      const outStat = await fsp.stat(finalPath);
       const saved = v.size - outStat.size;
       reclaimed += saved;
       processed++;
@@ -1551,7 +1629,7 @@ async function runBatch(batch, controlOrFn, onProgress) {
   }
 
   log(`# Run finished ${new Date().toISOString()}`);
-  log(`# Totals: processed=${processed} failed=${failed} (copied-to-_FAILED=${failedCopied}, source-unreadable=${failedNoCopy}, dest-lost=${failedDestLost}) already-done=${alreadyDone} ignored-non-video=${scan.ignored} reclaimed=${humanBytes(reclaimed)}`);
+  log(`# Totals: processed=${processed} failed=${failed} (copied-to-_FAILED=${failedCopied}, source-unreadable=${failedNoCopy}, dest-lost=${failedDestLost}, not-saved=${failedUnsaved}) already-done=${alreadyDone} ignored-non-video=${scan.ignored} reclaimed=${humanBytes(reclaimed)}`);
   if (hdrMetaDropped > 0) log(`# HDR: ${hdrMetaDropped} file(s) lost Dolby Vision metadata (see HDR-METADATA lines) — HDR color tags and HDR10 metadata kept`);
   if (destLost) log(`# Destination became unavailable during the run — remaining files were not attempted. Originals untouched.`);
   logStream.end();
@@ -1565,6 +1643,8 @@ async function runBatch(batch, controlOrFn, onProgress) {
     failedNoCopy,
     failedDestLost,
     failedChanging,
+    failedUnsaved,
+    error: saveError || undefined,
     destLost,
     stopped,
     alreadyDone,
@@ -1572,7 +1652,8 @@ async function runBatch(batch, controlOrFn, onProgress) {
     reclaimed,
     totalFiles,
     hdrMetaDropped,
-    partials
+    partials,
+    unsaved
   };
 }
 
@@ -1619,6 +1700,7 @@ module.exports = {
   scanFolder,
   runBatch,
   dryRunBatch,
+  noteMoved,
   isVideoFile,
   humanBytes,
   copyToFailed,

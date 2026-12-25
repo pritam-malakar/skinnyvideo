@@ -604,7 +604,7 @@ app.whenReady().then(async () => {
     check(before && before.status === 'skipped', `setup: row is terminal 'skipped' (got ${before && before.status})`);
     // Simulate the engine encoding it anyway (the pre-fix reality): Running
     // batch + exact-path file-start, then exact-path file-done with a size.
-    send('batch-status', { id: 1, status: 'Running' });
+    send('batch-status', { id: await run('queue[0].id'), status: 'Running' });
     await wait(150);
     send('progress', { type: 'file-start', file: skipPath, basename: 'skipMe.mov', index: 1, total: 2 });
     await wait(150);

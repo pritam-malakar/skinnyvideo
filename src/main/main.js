@@ -5,7 +5,7 @@ const fsp = fs.promises;
 const os = require('os');
 const { runBatch, dryRunBatch, scanFolder, isVideoFile, getBinaries, ffmpegStatus, ENGINE_MISSING_MESSAGE, VIDEO_EXTS, tierDefaults, TIER_CONSTANTS, videoDuration } = require('../encoder/pipeline');
 const { flattenRunDir } = require('../encoder/flatten');
-const { findOrphanPartials, deletePartials, isUnderRoots, classifyPartials, recoverPartials } = require('../encoder/orphans');
+const { findOrphanPartials, deletePartials, isUnderRoots, classifyPartials, recoverPartials, isOnUnmountedVolume, stillTracked } = require('../encoder/orphans');
 const { stageFileList } = require('../encoder/stage');
 const { runQueue, releasePauseGate, requestStop, reorderPending } = require('./queue-runner');
 const { revealInFinder, revealFolder } = require('./reveal');
@@ -229,9 +229,10 @@ function createWindow() {
     handleCloseAttempt(quitState, {
       preventDefault: () => e.preventDefault(),
       confirmQuit: confirmStopAndQuit,
-      proceed: () => stopRunThenQuit(() => {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
-      })
+      /* The button says "Stop and quit", so quit: closing only the window left
+         the app running on macOS with forceQuit stuck on, and every later run
+         unguarded. */
+      proceed: () => stopRunThenQuit(() => app.quit())
     });
   });
 }
@@ -360,8 +361,13 @@ app.whenReady().then(() => {
     findOrphanPartials(recordedPartials, sweepRoots)
       .then((found) => classifyPartials(found, prefs.partialInfo, videoDuration))
       .then((orphans) => {
-        prefs.pendingDests = [];
-        prefs.pendingPartials = orphans.map((o) => o.path);
+        if (!queueRunning) prefs.pendingDests = [];
+        /* Drop only what this sweep checked and ruled out. Kept: leftovers on a
+           drive that isn't mounted right now, and anything a run started
+           meanwhile has recorded. */
+        const offered = new Set(orphans.map((o) => o.path));
+        const gone = new Set(recordedPartials.filter((p) => !offered.has(p) && !isOnUnmountedVolume(p)));
+        prefs.pendingPartials = (Array.isArray(prefs.pendingPartials) ? prefs.pendingPartials : []).filter((p) => !gone.has(p));
         prunePartialInfo();
         savePrefs();
         if (orphans.length && mainWindow && !mainWindow.isDestroyed()) {
@@ -377,7 +383,7 @@ app.whenReady().then(() => {
           }
         }
       })
-      .catch(() => { prefs.pendingDests = []; savePrefs(); });
+      .catch(() => { if (!queueRunning) prefs.pendingDests = []; savePrefs(); });
   } else if (Array.isArray(prefs.pendingDests) && prefs.pendingDests.length) {
     prefs.pendingDests = [];
     savePrefs();
@@ -569,6 +575,7 @@ ipcMain.handle('start-queue', async (_evt, batches) => {
   const engine = ffmpegStatus();
   if (!engine.ok) return { ok: false, engineMissing: true, error: ENGINE_MISSING_MESSAGE };
   queueRunning = true;
+  quitState.forceQuit = false;     // never inherit an earlier teardown's pass
   quitState.queueRunning = true;   // arm the close-guard for the WHOLE run
   stopRequested = false;
   keepAwake.start();               // released in the finally below, however the run ends
@@ -630,14 +637,14 @@ ipcMain.handle('start-queue', async (_evt, batches) => {
     quitState.queueRunning = false;   // run ended → guard disarms, close is instant
     quitState.isFinalizing = false;   // run ended → never leave the guard armed
     /* A recorded partial leaves the tracking set ONLY when it is confirmed gone
-       from disk — renamed onto its final name, unlinked by the pipeline, or
+       from disk (an unmounted drive proves nothing) — renamed onto its final name, unlinked by the pipeline, or
        swept by flatten. Anything still on disk stays recorded (e.g. a final
        rename that threw, which fails the batch before flatten runs), so the
        next launch can still offer to clean it up. */
     try {
       prefs.pendingDests = [];
       prefs.pendingPartials = (Array.isArray(prefs.pendingPartials) ? prefs.pendingPartials : [])
-        .filter((p) => !runPartials.has(p) || fs.existsSync(p));
+        .filter((p) => !runPartials.has(p) || stillTracked(p));
       prunePartialInfo();
       savePrefs();
     } catch { /* non-fatal */ }
@@ -701,9 +708,9 @@ ipcMain.handle('enqueue-batch', async (_evt, batch) => {
    removal here; the tombstone makes runQueue skip the batch at its turn.
    Tombstone (not splice): liveBatches is being iterated by index — splicing
    would shift the loop. A batch already past its turn (running/finished) is
-   unaffected: the flag is only consulted at the turn boundary. Ids are
-   session-monotonic (renderer nextId++), so a tombstone can never collide
-   with a later batch. Safe to set with no run live (pre-Start removals never
+   unaffected: the flag is only consulted at the turn boundary. Ids never
+   repeat, even across windows (renderer nextId), so a tombstone can never
+   collide with a later batch. Safe to set with no run live (pre-Start removals never
    reach the Start payload anyway — it's rebuilt from the renderer queue). */
 ipcMain.handle('remove-batch', async (_evt, batchId) => {
   rt(batchId).removed = true;
@@ -918,7 +925,7 @@ ipcMain.handle('free-space', async (_evt, p) => {
 ipcMain.handle('delete-orphans', async (_evt, paths) => {
   const recorded = Array.isArray(prefs.pendingPartials) ? prefs.pendingPartials : [];
   const deleted = await deletePartials(paths, { recorded, roots: knownOutputRoots() });
-  prefs.pendingPartials = recorded.filter((p) => fs.existsSync(p));
+  prefs.pendingPartials = recorded.filter((p) => stillTracked(p));
   prunePartialInfo();
   savePrefs();
   return { deleted };
@@ -929,7 +936,7 @@ ipcMain.handle('delete-orphans', async (_evt, paths) => {
 ipcMain.handle('recover-orphans', async (_evt, paths) => {
   const recorded = Array.isArray(prefs.pendingPartials) ? prefs.pendingPartials : [];
   const recovered = await recoverPartials(paths, { recorded, roots: knownOutputRoots(), info: prefs.partialInfo || {}, durationOf: videoDuration });
-  prefs.pendingPartials = recorded.filter((p) => fs.existsSync(p));
+  prefs.pendingPartials = recorded.filter((p) => stillTracked(p));
   prunePartialInfo();
   savePrefs();
   return { recovered: recovered.length };
