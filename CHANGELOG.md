@@ -9,6 +9,8 @@
   marked a good encode failed. It now sees that the file is still being written.
 - **"Stop and quit" quits.** From the window's close button it only closed the
   window, and from then on closing or quitting during an encode gave no warning.
+  The encoder is also stopped before the app closes; it could run on by itself
+  for a few seconds.
 - **Dry run no longer says every file failed.** Rows read Previewed, and the
   run summary keeps the estimated savings on screen.
 - **A batch added after reopening the window always runs.** If you had removed

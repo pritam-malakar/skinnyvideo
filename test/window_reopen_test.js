@@ -66,12 +66,15 @@ app.whenReady().then(async () => {
     await add('Big');
     await js('startBtn.click()');
     await until(() => js('queue[1].files[0].status === "running" && queue[1].files[0].progress > 0'));
-    let quit = false;
-    app.once('will-quit', (e) => { e.preventDefault(); quit = true; });
+    let quit = false, encoders = null;
+    const running = () => spawnSync('pgrep', ['-f', path.join(SB, 'Big')], { encoding: 'utf8' }).stdout.trim();
+    const before = running();
+    app.once('will-quit', (e) => { e.preventDefault(); encoders = running(); quit = true; });
     BrowserWindow.getAllWindows()[0].close();
     await until(() => quit, 10000);
     check(dialogs === 1, `QUIT: asked once (${dialogs})`);
     check(quit, 'QUIT: "Stop and quit" from the red button quits the app');
+    check(before !== '' && encoders === '', `QUIT: the encoder is gone before the app is (running: "${before}", at quit: "${encoders}")`);
     check(!outputs().some((f) => /\.tmp/.test(f)), `QUIT: no partial left (${outputs()})`);
   } catch (e) { console.error(e); FAIL.push('threw: ' + e.message); }
   finish();
