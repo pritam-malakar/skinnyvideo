@@ -392,7 +392,7 @@ app.whenReady().then(async () => {
       `renderer shows batch 04 finished, not stuck Queued (pills: ${JSON.stringify(dom.pills)})`);
     check(/Done/i.test(dom.pills[2] || ''), `renderer shows batch 03 (the skip batch) Done (pill: ${dom.pills[2]})`);
     if (MODE === 'skipthree') {
-      const term3 = batchStatuses.filter((s) => s.id === 3).slice(-1)[0];
+      const term3 = batchStatuses.filter((s) => s.id === order[2]).slice(-1)[0];
       check(term3 && /with failures/.test(term3.status || ''), `batch 03 ended done+failed+skipped (got ${term3 && term3.status})`);
       check(outs.some((f) => /keep3/i.test(f)) && !outs.some((f) => /ghost3/i.test(f)), 'batch 03: kept file done, removed file failed (no output)');
     }
@@ -604,7 +604,7 @@ app.whenReady().then(async () => {
     check(before && before.status === 'skipped', `setup: row is terminal 'skipped' (got ${before && before.status})`);
     // Simulate the engine encoding it anyway (the pre-fix reality): Running
     // batch + exact-path file-start, then exact-path file-done with a size.
-    send('batch-status', { id: 1, status: 'Running' });
+    send('batch-status', { id: await run('queue[0].id'), status: 'Running' });
     await wait(150);
     send('progress', { type: 'file-start', file: skipPath, basename: 'skipMe.mov', index: 1, total: 2 });
     await wait(150);

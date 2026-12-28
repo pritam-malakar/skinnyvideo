@@ -234,10 +234,14 @@ app.whenReady().then(async () => {
     await run(`document.getElementById('add-to-queue').click(); true;`); await wait(350);
     const bId = await idByFile('b1');
     await run(`document.getElementById('start').click(); true;`);
-    await wait(250);                                  // A encoding
+    // Hold A's encoder: a fast Mac would finish A, and rightly start B, before Stop.
+    let a = null;
+    for (let k = 0; k < 500 && !a; k++) { a = [...rtm.values()].map((s) => s.child).find(Boolean); if (!a) await wait(10); }
+    check(!!a && a.kill('SIGSTOP'), 'batch A is encoding, held until Stop lands');
     await addPick();                                  // DROP C mid-run
     const cId = await idByFile('c1');
-    await run(`window.api.stopQueue(); true;`);        // hard-stop
+    await run(`window.api.stopQueue()`);               // hard-stop
+    if (a) a.kill('SIGCONT');
     for (let k = 0; k < 120 && !lastFinished; k++) await wait(700);
     const outs = outFiles();
     console.log('  RESULT', JSON.stringify({ bId, cId, outs, stopped: lastFinished && lastFinished.stopped, statuses: batchStatuses.map((s) => ({ id: s.id, st: s.status })) }));

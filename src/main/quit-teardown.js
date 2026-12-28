@@ -40,6 +40,16 @@ function beginCancel(state, deps = {}) {
   }
 }
 
+/* Resolves once the child is gone. Bounded, because one stuck in
+   uninterruptible I/O never exits, not even on SIGKILL. */
+function childGone(child, capMs) {
+  if (!child || child.exitCode != null || child.signalCode != null || typeof child.once !== 'function') return Promise.resolve();
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, capMs);
+    child.once('exit', () => { clearTimeout(t); resolve(); });
+  });
+}
+
 /* Cancel every live batch, then wait for the run to actually unwind before the
    caller closes. deps:
      runtime          — Map of batchId -> runtime state
@@ -51,12 +61,17 @@ function beginCancel(state, deps = {}) {
 function quitViaCancel(deps) {
   const { runtime, releasePauseGate, stopQueue, runPromise, onSettled } = deps;
   if (stopQueue) stopQueue();
+  /* A cancelled run resolves without waiting for its encoder, and the SIGKILL
+     timer above dies with the app. Quitting at that point left ffmpeg running
+     on its own for seconds, so wait for the process as well. */
+  const encoders = runtime ? [...runtime.values()].map((s) => childGone(s && s.child, HARD_KILL_MS + 1000)) : [];
   if (runtime) {
     for (const state of runtime.values()) beginCancel(state, { releasePauseGate });
   }
   const p = (typeof runPromise === 'function' ? runPromise() : runPromise) || Promise.resolve();
   return Promise.resolve(p)
     .catch(() => { /* a failed/aborted run still quits */ })
+    .then(() => Promise.all(encoders))
     .then(() => { if (onSettled) onSettled(); });
 }
 

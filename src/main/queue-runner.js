@@ -1,7 +1,7 @@
 const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
-const { runBatch, dryRunBatch } = require('../encoder/pipeline');
+const { runBatch, dryRunBatch, noteMoved } = require('../encoder/pipeline');
 const { flattenRunDir } = require('../encoder/flatten');
 const { stageFileList } = require('../encoder/stage');
 
@@ -53,7 +53,9 @@ function requestStop(runtime, { setStopFlag, onResumed }) {
                                with { final, source } (source = original path)
    Returns the accumulated totals. */
 async function runQueue(batches, { send, isStopRequested, rt, onPartial, recordedPartials }) {
-  const totals = { processed: 0, failed: 0, failedCopied: 0, failedNoCopy: 0, failedDestLost: 0, failedChanging: 0, destLost: false, skippedNonVideo: 0, reclaimed: 0, alreadyDone: 0, hdrMetaDropped: 0 };
+  const totals = { processed: 0, failed: 0, failedCopied: 0, failedNoCopy: 0, failedDestLost: 0, failedChanging: 0, failedUnsaved: 0, destLost: false, skippedNonVideo: 0, reclaimed: 0, alreadyDone: 0, hdrMetaDropped: 0 };
+
+  const unsaved = [];   // finished-but-unrenamed temp files; a later batch can share their run folder
 
   /* OPTION A — DRAIN THE LIVE QUEUE: `batches` is a LIVE array. main appends
      mid-run drops to this same object (via 'enqueue-batch'), so the condition
@@ -188,6 +190,8 @@ async function runQueue(batches, { send, isStopRequested, rt, onPartial, recorde
        deleted after the run), so a launch check can compare against it. */
     control.onPartial = (p, info) => onPartial && onPartial(p, info && { ...info, source: stageMap.get(info.source) || info.source });
 
+    control.originalOf = (p) => stageMap.get(p) || p;
+
     /* v2.8.0 LIVE SKIP — consulted by the pipeline at every file boundary,
        before it spawns that file's encoder. Re-reads rt().skips on EVERY call
        (the 'set-batch-skips' IPC replaces the Set live), so a skip — or an
@@ -257,7 +261,8 @@ async function runQueue(batches, { send, isStopRequested, rt, onPartial, recorde
     /* Flatten EVERYTHING into runDir (flat canonical layout). Non-fatal. */
     if (!isDry && result && result.runDir && fs.existsSync(result.runDir)) {
       try {
-        const lifted = await flattenRunDir(result.runDir, result.partials);
+        unsaved.push(...(result.unsaved || []));
+        const lifted = await flattenRunDir(result.runDir, result.partials, { keep: unsaved, onMove: noteMoved });
         try {
           if (stageMethods) {
             fs.appendFileSync(
@@ -282,6 +287,7 @@ async function runQueue(batches, { send, isStopRequested, rt, onPartial, recorde
     totals.failedNoCopy += result.failedNoCopy || 0;
     totals.failedDestLost += result.failedDestLost || 0;
     totals.failedChanging += result.failedChanging || 0;
+    totals.failedUnsaved += result.failedUnsaved || 0;
     if (result.destLost) totals.destLost = true;
     totals.skippedNonVideo += result.skippedNonVideo || 0;
     totals.reclaimed += result.reclaimed || 0;

@@ -102,7 +102,10 @@ let current = {
   files: []            // [{path, name, size}] — frozen into the batch on Add
 };
 let queue = [];           // ordered list of batches
-let nextId = 1;
+/* Seeded from the clock, not 1: main keeps per-batch state (removed, skips) by
+   id for as long as the app runs, and this page starts over whenever the window
+   is closed and reopened. A reused id inherited the old batch's state. */
+let nextId = Date.now();
 let lastRun = null;
 let currentBatchId = null;
 let perFileTimes = [];
@@ -223,9 +226,10 @@ function computeQueueWork() {
   // finished work across ALL batches, and agree with the bar/ETA above.
   let completed = 0, failedCount = 0, reclaimedBytes = 0;
   for (const b of queue) {
+    if (b.pastRun) continue;            // finished before this run's Start
     const bpms = bpmsFor(b.tier);
     for (const f of b.files) {
-      if (f.status === 'skipped' || f.status === 'notstarted') continue;
+      if (f.status === 'skipped' || f.status === 'notstarted' || f.status === 'previewed') continue;
       const size = (Number.isFinite(f.size) && f.size > 0) ? f.size : 0;
       totalBytes += size;
       if (f.status === 'done' || f.status === 'existed' || f.status === 'failed' || f.status === 'cancelled') {
@@ -260,8 +264,9 @@ function computeQueueWork() {
 function computeQueueFileText() {
   let total = 0, terminal = 0, runningName = '', runningBatchName = '', running = false;
   for (const b of queue) {
+    if (b.pastRun) continue;
     for (const f of b.files) {
-      if (f.status === 'skipped' || f.status === 'notstarted') continue;
+      if (f.status === 'skipped' || f.status === 'notstarted' || f.status === 'previewed') continue;
       total++;
       if (f.status === 'running') { runningName = f.name; runningBatchName = b.srcName || ''; running = true; }
       else if (f.status === 'done' || f.status === 'existed' || f.status === 'failed' || f.status === 'cancelled') terminal++;
@@ -323,7 +328,7 @@ function updateOverallProgressEta() {
 /* A file row in a settled state — done/failed/cancelled/already-present/
    operator-skipped. Used to resolve file-done events to the right row and to
    reconcile leftovers when a batch reaches a terminal status (BUG A). */
-const TERMINAL_FILE_STATUSES = new Set(['done', 'failed', 'cancelled', 'existed', 'skipped', 'notstarted']);
+const TERMINAL_FILE_STATUSES = new Set(['done', 'failed', 'cancelled', 'existed', 'skipped', 'notstarted', 'previewed']);
 function isTerminalFileStatus(s) { return TERMINAL_FILE_STATUSES.has(s); }
 
 /* BUG A — once a batch reaches a terminal status, make sure NO file row is
@@ -340,6 +345,7 @@ function reconcileBatchFiles(item) {
     if (kind === 'cancelled') f.status = 'cancelled';
     else if (kind === 'stopped') { f.status = 'notstarted'; f.progress = 0; continue; }
     else if (kind === 'failed') f.status = 'failed';
+    else if (item.dryRun) { f.status = 'previewed'; f.progress = 0; continue; }   // a preview encodes nothing
     else f.status = (f.status === 'running') ? 'done' : 'failed';
     f.progress = 100;
   }
@@ -911,7 +917,7 @@ let runBatchIds = new Set();
    a file in flight; "not started" only after a Stop. done is the lone green
    (success); failed red; rest neutral. */
 function summaryCountsHtml() {
-  let done = 0, failed = 0, skipped = 0, cancelled = 0, notStarted = 0;
+  let done = 0, failed = 0, skipped = 0, cancelled = 0, notStarted = 0, previewed = 0;
   for (const b of queue) {
     if (!runBatchIds.has(b.id)) continue;
     for (const f of b.files) {
@@ -920,6 +926,7 @@ function summaryCountsHtml() {
       else if (f.status === 'skipped' || f.status === 'existed') skipped++;
       else if (f.status === 'cancelled') cancelled++;
       else if (f.status === 'notstarted') notStarted++;
+      else if (f.status === 'previewed') previewed++;
     }
   }
   const seg = (n, label, cls) =>
@@ -933,6 +940,10 @@ function summaryCountsHtml() {
   }
   if (notStarted > 0) {
     html += `<span class="vsep">·</span>` + seg(notStarted, 'not started', 'c-skip');
+  }
+  if (previewed > 0) {
+    const p = seg(previewed, 'previewed', 'c-skip');
+    html = (done + failed + skipped + cancelled + notStarted === 0) ? p : html + `<span class="vsep">·</span>` + p;
   }
   return `<div class="summary-counts">${html}</div>`;
 }
@@ -1404,6 +1415,10 @@ async function stageFiles(paths, id = (current.scanId = ++scanSeq)) {
   try {
     const scan = await window.api.scanFiles(paths);
     if (!isLatestScan(token, id)) return;   // reassigned or re-picked mid-scan → drop this stale result
+    /* A folder dropped together with a file inside it finds that file twice.
+       It is encoded once, so it gets one row. */
+    scan.videos = [...new Map(scan.videos.map((v) => [v.file, v])).values()];
+    scan.totalSize = scan.videos.reduce((a, v) => a + (v.size || 0), 0);
     current.videoCount = scan.videos.length;
     current.ignoredCount = scan.ignored;
     current.totalSize = scan.totalSize || scan.videos.reduce((a, v) => a + (v.size || 0), 0);
@@ -1595,7 +1610,7 @@ if (addBtn) addBtn.addEventListener('click', addCurrentToQueue);
 const PILL_LABEL = {
   queued: 'Queued', running: 'Running', paused: 'Paused',
   done: 'Done', failed: 'Failed', cancelled: 'Cancelled', cancelling: 'Cancelling…',
-  stopped: 'Stopped', notstarted: 'Not started',
+  stopped: 'Stopped', notstarted: 'Not started', previewed: 'Previewed',
   skipped: 'Skipped',    // operator-skipped via the ✕ on the row
   existed: 'Duplicate'   // pipeline resumability: this source's output already present
 };
@@ -1921,7 +1936,7 @@ function buildFileRow(file, i, batchId, entering, batchStatus) {
     statusCol.appendChild(note);
   }
   // Bar omitted for skipped — there's nothing to show.
-  if (file.status !== 'skipped') {
+  if (file.status !== 'skipped' && file.status !== 'previewed') {
     const fbar = document.createElement('div');
     fbar.className = 'progressbar';
     const fbi = document.createElement('i');
@@ -2233,6 +2248,7 @@ startBtn.addEventListener('click', async () => {
   stopBtn.classList.remove('hidden');
   runActive = true;
   runBatchIds = new Set();
+  for (const b of queue) b.pastRun = !toRun.includes(b);   // the progress card covers this run only
   updateFlowState();   // run in progress → clear the orange cue
   /* FIX 2: throughput model starts now. Show a calm "Estimating…" until the
      first live signal, then a continuous whole-queue countdown. A 1s ticker
@@ -2567,8 +2583,18 @@ window.api.onQueueFinished(({ totals, stopped }) => {
   lines.push(summaryCountsHtml());
   if (stopped) lines.push(`<div class="muted">Stopped by user — one file at a time, never mid-file.</div>`);
   // A Stopped batch ran in this run and finished files: it counts, like Done.
-  const doneBatches = queue.filter((q) => runBatchIds.has(q.id) && (q.status === 'done' || q.status === 'stopped')).length;
-  lines.push(
+  const doneBatches = queue.filter((q) => runBatchIds.has(q.id) && !q.dryRun && (q.status === 'done' || q.status === 'stopped')).length;
+  const previews = queue.filter((q) => runBatchIds.has(q.id) && q.dryRun && q.lastResult && q.lastResult.dry);
+  if (previews.length) {
+    const n = previews.reduce((a, q) => a + (q.lastResult.totalFiles || 0), 0);
+    const est = previews.reduce((a, q) => a + (q.lastResult.estReclaim || 0), 0);
+    lines.push(
+      `<div class="reclaimed-line">Preview: about <strong>${humanBytes(est)}</strong> could be reclaimed from `
+      + `<strong>${n}</strong> video${n === 1 ? '' : 's'}. A preview writes no files.</div>`
+    );
+  }
+  const onlyPreviews = previews.length > 0 && previews.length === runBatchIds.size;
+  if (!onlyPreviews) lines.push(
     `<div class="reclaimed-line">Reclaimed <strong>${humanBytes(totals.reclaimed)}</strong> across `
     + `<strong>${totals.processed}</strong> file${totals.processed === 1 ? '' : 's'} `
     + `in ${doneBatches} batch${doneBatches === 1 ? '' : 'es'}.</div>`
@@ -2597,6 +2623,12 @@ window.api.onQueueFinished(({ totals, stopped }) => {
     const destLost = totals.failedDestLost || 0;
     const changing = totals.failedChanging || 0;
     const plural = (n) => (n === 1 ? '' : 's');
+
+    /* Encoded, but the final rename failed: the finished file is still there. */
+    const unsaved = totals.failedUnsaved || 0;
+    if (unsaved > 0) {
+      lines.push(`<div class="failed-line">${unsaved} file${plural(unsaved)} finished compressing but couldn’t be given ${unsaved === 1 ? 'its' : 'their'} final name. The next time SkinnyVideo opens, it will offer to keep ${unsaved === 1 ? 'it' : 'them'}. Open “Show log” for details.</div>`);
+    }
 
     /* Source still being written (copy/export in progress) when its turn came. */
     if (changing > 0) {
@@ -2633,7 +2665,7 @@ window.api.onQueueFinished(({ totals, stopped }) => {
 
     /* Fallback for an inconsistent breakdown (legacy result): never go silent
        about failures. */
-    if (ordinary === 0 && destLost === 0 && !totals.destLost && changing === 0) {
+    if (ordinary === 0 && destLost === 0 && !totals.destLost && changing === 0 && unsaved === 0) {
       const f = totals.failed;
       lines.push(`<div class="failed-line">${f} file${plural(f)} couldn’t be processed and ${f === 1 ? 'was' : 'were'} skipped. Open “Show log” for details.</div>`);
     }
