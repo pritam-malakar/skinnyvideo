@@ -117,6 +117,10 @@ const STALL_TIMEOUT_MS = 60000;
 const REACH_TIMEOUT_MS = 3000;
 /* Slowest disk the faststart rewrite is given time for (see armStall). */
 const FINALIZE_MIN_BYTES_PER_MS = 2000;   // 2 MB/s
+/* Progress that counts as "at the end" for that wait. Lower than FINALIZE_NEAR:
+   ffmpeg reports twice a second, so a short, fast encode can go silent for the
+   rewrite with its last report a few percent short of 100. */
+const STALL_NEAR_END = 0.95;
 
 /* ─── Finalization detector (v2.2.8) ─────────────────────────────────────────
    Separate from the stall watchdog. Finalization is NOT silence — it's "encode
@@ -234,7 +238,7 @@ function runCmd(cmd, args, { onStderr, onStdout, signal, onSpawn, stallTimeoutMs
          · same size, newer mtime → alive: the +faststart pass rewrites the
                                    whole file in place, silent and without
                                    growing it, for minutes on a slow disk.
-         · same size, same mtime, encode at ~100% → probably that same pass on
+         · same size, same mtime, encode at ≥95% → probably that same pass on
                                    a share that reports mtime late. Kill only
                                    after max(ceiling, size at 2 MB/s).
          · same size otherwise   → genuine stall; kill now (same promptness
@@ -288,7 +292,7 @@ function runCmd(cmd, args, { onStderr, onStdout, signal, onSpawn, stallTimeoutMs
         if (typeof size === 'number') {
           let p = null;
           try { p = getProgress ? getProgress() : null; } catch { p = null; }
-          const allowMs = (typeof p === 'number' && p >= FINALIZE_NEAR)
+          const allowMs = (typeof p === 'number' && p >= STALL_NEAR_END)
             ? Math.max(ceilingMs, size / FINALIZE_MIN_BYTES_PER_MS) : 0;
           const silentMs = Date.now() - lastAliveAt;
           if (silentMs < allowMs) { armStall(); return; }

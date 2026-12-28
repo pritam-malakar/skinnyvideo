@@ -136,9 +136,9 @@ async function caseLatemtime() {
       probeOutSize: async () => ({ size: 1000, mtimeMs: 5 }), getProgress: () => progress });
     return { r, s: (Date.now() - t0) / 1000 };
   };
-  const [end, mid] = await Promise.all([go(1), go(0.5)]);
-  console.log(`  latemtime: at 100% killed after ${end.s.toFixed(1)}s, at 50% after ${mid.s.toFixed(1)}s`);
-  check(end.r.stallReason === 'no-growth' && end.s >= 6 && end.s < 12, 'at ~100% a silent output gets until the ceiling, and no longer');
+  const [end, mid] = await Promise.all([go(0.96), go(0.5)]);
+  console.log(`  latemtime: at 96% killed after ${end.s.toFixed(1)}s, at 50% after ${mid.s.toFixed(1)}s`);
+  check(end.r.stallReason === 'no-growth' && end.s >= 6 && end.s < 12, 'near the end a silent output gets until the ceiling, and no longer');
   check(mid.r.stallReason === 'no-growth' && mid.s < 4, 'mid-encode it is still killed at the window');
 }
 
